@@ -14,6 +14,17 @@ Anser is a PHP-based microservices orchestration library. You can use this libra
 
 [正體中文文件](README_zh-TW.md)
 
+> **Status:** the last commit on `main` was made on 2023-10-01 (the `dev` branch was last updated on 2023-10-09). The project has not been updated since and is not actively maintained.
+
+## Requirements
+
+- PHP `^7.4 || ^8.0`
+- [`sdpmlab/anser-action`](https://github.com/SDPM-lab/Anser-Action) `^0.3.0` (provides `ServiceList`, `SimpleService` and the `Action` classes used below)
+- [`predis/predis`](https://github.com/predis/predis) `^2.0` (used by the optional Redis backup mechanism)
+- `pingyi/json-serializer` `^0.1.2`
+
+These are installed automatically by Composer.
+
 ## Installation
 
 Install Anser library via Composer:
@@ -147,14 +158,13 @@ class OrderService extends SimpleService
     }
 
     /**
-     * Delete order
+     * Delete the order created by a runtime orchestrator
      *
-     * @param string $order_key
      * @param string $u_key
      * @param string $orch_key
      * @return ActionInterface
      */
-    public function deleteOrderByOrchKey(
+    public function deleteOrderByRuntimeOrch(
         string $u_key,
         string $orch_key
     ): ActionInterface {
@@ -166,7 +176,7 @@ class OrderService extends SimpleService
             ->doneHandler(
                 function (
                     ResponseInterface $response,
-                    Action $action
+                    ActionInterface $action
                 ) {
                     $resBody = $response->getBody()->getContents();
                     $data    = json_decode($resBody, true);
@@ -196,9 +206,11 @@ class OrderService extends SimpleService
 }
 ```
 
+`log_message()` in this example is CodeIgniter 4's logging helper; replace it with the logger of your own framework.
+
 You can directly refer to the [`Anser-Action`](https://github.com/SDPM-lab/Anser-Action) library to understand what mechanism Anser provides to handle microservices connections.
 
-### orchestrate Microservices
+### Orchestrate Microservices
 
 In Anser, you can orchestrate your microservices through the `Orchestrator` class. We provide an example, you can refer to it to quickly create an orchestration class:
 
@@ -214,7 +226,6 @@ use App\Anser\Services\V2\PaymentService;
 use App\Anser\Services\V2\OrderService;
 use Exception;
 use SDPMlab\Anser\Orchestration\OrchestratorInterface;
-use SDPMlab\Anser\Orchestration\Saga\Cache\CacheFactory;
 
 class CreateOrderOrchestrator extends Orchestrator
 {
@@ -439,15 +450,21 @@ class CreateOrderOrchestrator extends Orchestrator
     protected function defineResult()
     {
         $data["data"] = [
-            "status"    => $this->isSuccess(),
-            "order_key" => $this->order_key,
+            "status"       => $this->isSuccess(),
+            "order_key"    => $this->order_key,
             "product_data" => $this->product_data,
             "total"        => $this->total
         ];
 
-        if (!$this->isSuccess()) {
-            $data["data"]["isCompensationSuccess"] = $this->isCompensationSuccess();
-        }
+        return $data;
+    }
+
+    protected function defineFailResult()
+    {
+        $data["data"] = [
+            "status"                => $this->isSuccess(),
+            "isCompensationSuccess" => $this->isCompensationSuccess(),
+        ];
 
         return $data;
     }
@@ -463,6 +480,8 @@ In `addAction()`, you can pass in two types to achieve different orchestration n
 2. Pass in `callable`. When the microservices orchestrator executes this step, it will execute this Closure and pass in the Runtime Orchestrator. You can get the data of other steps through the Runtime Orchestrator instance to meet more logical requirements, and return the instance of `SDPMlab\Anser\Service\ActionInterface` at the end.
 
 Use the `transStart()` method to start a Saga transaction, and end the Saga transaction in the `transEnd()` method. Then, you can use the `setCompensationMethod()` method to define the compensation behavior of each step. When the step fails, the compensation behavior will be executed automatically.
+
+The result of `build()` comes from `defineResult()` when every step succeeds, and from `defineFailResult()` when a step fails. If you do not override `defineFailResult()`, the orchestrator throws an `SDPMlab\Anser\Exception\OrchestratorException` on failure (after running the compensation, if a Saga transaction was started). If you do not override `defineResult()`, `build()` returns the value of `isSuccess()`.
 
 ### Define Compensation
 
@@ -587,6 +606,69 @@ Finally, you will get the return value after the `build()` is completed. This re
 
 The above is a full-featured example of the use of Anser Orchestrator Saga. You can use this example to understand how to use Anser Orchestrator.
 
+### Backup and restart with Redis (optional)
+
+Anser can store a running orchestrator in Redis so that, if the service is interrupted, the unfinished orchestrators can be compensated and optionally run again. The only cache driver currently provided is `predis` (`CacheFactory::CACHE_DRIVER_PREDIS`).
+
+1. Initialize the cache driver before running the orchestrator. The `Config` constructor takes `scheme`, `host`, `port`, `timeout`, `db` and `serverName`; `serverName` is used as the Redis hash key that groups the orchestrators of one server.
+
+    ```php
+    use SDPMlab\Anser\Orchestration\Saga\Cache\CacheFactory;
+    use SDPMlab\Anser\Orchestration\Saga\Cache\Redis\Config;
+
+    CacheFactory::initCacheDriver(
+        CacheFactory::CACHE_DRIVER_PREDIS,
+        new Config("tcp", "localhost", 6379, 0, 0, "Anser_Server_1")
+    );
+    ```
+
+2. Enable the backup in your orchestrator. A Saga transaction (`transStart()`) must be started in `definition()` when the backup is enabled.
+
+    ```php
+    class CreateOrderOrchestrator extends Orchestrator
+    {
+        protected bool $useBackup = true;
+        // ...
+    }
+    ```
+
+    While the orchestrator runs, it is serialized into Redis and updated after each step; it is removed from Redis once its steps have finished running.
+
+3. Restart the orchestrators left in Redis with `SDPMlab\Anser\Orchestration\Saga\Restarter\Restarter` (call `CacheFactory::initCacheDriver()` first, because the restarter uses the cache instance that already exists). Each restart first runs the compensation of the stored orchestrator; when the `reBuild` argument is `true`, the orchestrator is then built again.
+
+    ```php
+    use SDPMlab\Anser\Orchestration\Saga\Restarter\Restarter;
+
+    $restarter = new Restarter();
+
+    // The orchestrators of one server (or an array of server names)
+    $result = $restarter->reStartOrchestratorsByServer(CreateOrderOrchestrator::class, "Anser_Server_1", true);
+
+    // The orchestrators of every server
+    $result = $restarter->reStartOrchestratorsByClass(CreateOrderOrchestrator::class, true);
+
+    $restarter->getIsSuccess();
+    $restarter->getFailOrchestrator();
+    ```
+
+## Project Layout
+
+```
+src/
+├── Exception/                 # OrchestratorException, StepException, SagaException, RedisException, RestarterException
+└── Orchestration/
+    ├── Orchestrator.php       # Base class of your orchestrators
+    ├── Step.php               # A step of an orchestrator
+    └── Saga/
+        ├── SimpleSaga.php     # Base class of your compensation logic
+        ├── Cache/             # CacheFactory and the Redis (predis) cache handler
+        └── Restarter/         # Restarter for orchestrators stored in the cache
+develop/                       # CodeIgniter 4 app used while developing the library
+docker-compose.yml             # Development environment (PHP 8.1 + nginx services, MySQL 5.7, Redis)
+```
+
+The `develop/` app and `docker-compose.yml` are only for developing Anser itself; they are not part of the Composer package's autoloaded code.
+
 ## License
 
-Anser is released under the MIT License. See the bundled [LICENSE](LICENSE),
+Anser is released under the MIT License. See the bundled [LICENSE](LICENSE).
